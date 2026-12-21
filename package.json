@@ -18,23 +18,23 @@
     "check:bundle": "node scripts/check-bundle-secrets.mjs dist"
   },
   "dependencies": {
-    "@supabase/supabase-js": "^2.110.8",
-    "@tailwindcss/vite": "^4.1.14",
+    "@supabase/supabase-js": "^2.120.1",
+    "@tailwindcss/vite": "^4.3.5",
     "@vitejs/plugin-react": "^5.0.4",
     "jspdf": "^4.2.1",
-    "react": "^19.0.1",
-    "react-dom": "^19.0.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
     "react-router-dom": "^7.18.1",
     "vite": "^6.2.3"
   },
   "devDependencies": {
-    "@electric-sql/pglite": "^0.2.17",
+    "@electric-sql/pglite": "^0.6.3",
     "@types/node": "^22.14.0",
-    "autoprefixer": "^10.4.21",
+    "autoprefixer": "^10.7.1",
     "dotenv": "^18.0.10",
-    "esbuild": "^0.25.0",
+    "esbuild": "^0.28.2",
     "tailwindcss": "^4.1.14",
-    "tsx": "^4.21.0",
+    "tsx": "^4.23.16",
     "typescript": "~5.8.2",
     "vite": "^6.2.3"
   }
