@@ -1,0 +1,168 @@
+@import "tailwindcss";
+
+@theme {
+  --color-primary: #1f6f43;
+  --color-on-primary: #ffffff;
+  --color-primary-container: #2e8b57;
+  --color-on-primary-container: #d6f5e1;
+  --color-inverse-primary: #8fd8a8;
+  --color-primary-fixed: #c8f0d6;
+  --color-primary-fixed-dim: #8fd8a8;
+  --color-on-primary-fixed: #002110;
+  --color-on-primary-fixed-variant: #13522f;
+
+  --color-secondary: #8a5100;
+  --color-on-secondary: #ffffff;
+  --color-secondary-container: #ffdcbc;
+  --color-on-secondary-container: #6b3e00;
+  --color-secondary-fixed: #ffdcbc;
+  --color-secondary-fixed-dim: #ffb86d;
+  --color-on-secondary-fixed: #2c1600;
+  --color-on-secondary-fixed-variant: #693c00;
+
+  --color-tertiary: #334358;
+  --color-on-tertiary: #ffffff;
+  --color-tertiary-container: #4a5a70;
+  --color-on-tertiary-container: #c1d1eb;
+  --color-tertiary-fixed: #d3e4fe;
+  --color-tertiary-fixed-dim: #b7c8e1;
+  --color-on-tertiary-fixed: #0b1c30;
+  --color-on-tertiary-fixed-variant: #38485d;
+
+  --color-error: #ba1a1a;
+  --color-on-error: #ffffff;
+  --color-error-container: #ffdad6;
+  --color-on-error-container: #93000a;
+
+  --color-surface: #f7faf7;
+  --color-surface-dim: #d8dadc;
+  --color-surface-bright: #f7f9fb;
+  --color-surface-container-lowest: #ffffff;
+  --color-surface-container-low: #f2f4f6;
+  --color-surface-container: #eceef0;
+  --color-surface-container-high: #e6e8ea;
+  --color-surface-container-highest: #e0e3e5;
+  --color-surface-variant: #e0e3e5;
+
+  --color-on-surface: #191c1e;
+  --color-on-surface-variant: #424752;
+  --color-inverse-surface: #2d3133;
+  --color-inverse-on-surface: #eff1f3;
+  --color-surface-tint: #2e8b57;
+
+  --color-outline: #727784;
+  --color-outline-variant: #c2c6d4;
+
+  --color-background: #f7faf7;
+  --color-on-background: #191c1e;
+
+  --spacing-margin-desktop: 32px;
+  --spacing-stack-sm: 8px;
+  --spacing-gutter: 24px;
+  --spacing-margin-mobile: 16px;
+  --spacing-stack-md: 16px;
+  --spacing-base: 4px;
+  --spacing-stack-lg: 32px;
+  --spacing-container-max: 1280px;
+
+  --font-body-md: 'Inter', sans-serif;
+  --font-price-display: 'Inter', sans-serif;
+  --font-headline-lg-mobile: 'Inter', sans-serif;
+  --font-headline-md: 'Inter', sans-serif;
+  --font-headline-xl: 'Inter', sans-serif;
+  --font-headline-lg: 'Inter', sans-serif;
+  --font-body-lg: 'Inter', sans-serif;
+  --font-label-bold: 'Inter', sans-serif;
+}
+
+/* Material Symbols Styling */
+.material-symbols-outlined {
+  font-family: 'Material Symbols Outlined';
+  font-weight: normal;
+  font-style: normal;
+  font-size: 24px;
+  line-height: 1;
+  letter-spacing: normal;
+  text-transform: none;
+  display: inline-block;
+  white-space: nowrap;
+  word-wrap: normal;
+  direction: ltr;
+  -webkit-font-smoothing: antialiased;
+  font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 24;
+}
+
+[data-weight="fill"] {
+  font-variation-settings: 'FILL' 1;
+}
+
+/* Typography Utility Classes matching specs */
+.text-headline-xl {
+  font-size: 40px;
+  line-height: 48px;
+  letter-spacing: -0.02em;
+  font-weight: 700;
+}
+
+.text-headline-lg {
+  font-size: 32px;
+  line-height: 40px;
+  letter-spacing: -0.01em;
+  font-weight: 700;
+}
+
+.text-headline-lg-mobile {
+  font-size: 24px;
+  line-height: 32px;
+  font-weight: 700;
+}
+
+.text-headline-md {
+  font-size: 24px;
+  line-height: 32px;
+  font-weight: 600;
+}
+
+.text-body-lg {
+  font-size: 18px;
+  line-height: 28px;
+  font-weight: 400;
+}
+
+.text-body-md {
+  font-size: 16px;
+  line-height: 24px;
+  font-weight: 400;
+}
+
+.text-label-bold {
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 600;
+}
+
+.text-price-display {
+  font-size: 28px;
+  line-height: 32px;
+  font-weight: 700;
+}
+
+/* Custom Scrollbar Hide */
+.scroll-hide::-webkit-scrollbar {
+  display: none;
+}
+
+.glass-card {
+  background: rgba(255, 255, 255, 0.8);
+  backdrop-filter: blur(8px);
+  border: 1px solid rgba(224, 227, 229, 0.5);
+}
+
+.product-thumb.active {
+  border-color: #003f87;
+  box-shadow: 0 0 0 2px rgba(0, 63, 135, 0.1);
+}
+
+.table-row:nth-child(even) { background-color: #f8fafc; }
+.table-row:hover { background-color: #f2f4f6; }
+
