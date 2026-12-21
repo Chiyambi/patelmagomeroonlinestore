@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Faq, SuccessStory, Testimony, WellnessTopic } from '../types';
-import { supabase } from './supabase';
-import { validateUploadFile } from './uploadValidation';
+import { supabase, uploadPublicImage } from './supabase';
 
 /*
  * Content managed by the store owner from the admin dashboard:
@@ -219,15 +218,15 @@ export async function submitTestimony(input: { name: string; location?: string; 
   const name = input.name.trim().slice(0, TESTIMONY_LIMITS.name);
   const message = input.message.trim().slice(0, TESTIMONY_LIMITS.message);
   if (!name || !message) throw new Error('Please enter your name and your experience.');
-  // No .select() here: the public may insert but cannot read unapproved rows back.
-  const { error } = await supabase.from('testimonies').insert({
-    name,
-    location: input.location?.trim().slice(0, TESTIMONY_LIMITS.location) || null,
-    message,
-    rating: Math.min(5, Math.max(1, Math.round(input.rating || 5))),
-    product_id: input.productId || null,
-    video_url: cleanVideoUrl(input.videoUrl),
-    is_approved: false,
+  // Goes through a database function that validates and rate-limits submissions;
+  // every testimony stays hidden until an admin approves it.
+  const { error } = await supabase.rpc('submit_testimony', {
+    p_name: name,
+    p_message: message,
+    p_rating: Math.min(5, Math.max(1, Math.round(input.rating || 5))),
+    p_location: input.location?.trim().slice(0, TESTIMONY_LIMITS.location) || null,
+    p_product_id: input.productId || null,
+    p_video_url: cleanVideoUrl(input.videoUrl),
   });
   if (error) throw error;
 }
@@ -298,20 +297,8 @@ export async function deleteFaq(id: string): Promise<void> {
 // Content image upload (admin only — stored in the product-images bucket)
 // ──────────────────────────────────────────────
 
-const CONTENT_IMAGE_BUCKET = import.meta.env.VITE_PRODUCT_IMAGES_BUCKET || 'product-images';
 
 export async function uploadContentImage(file: File): Promise<string> {
-  const validation = validateUploadFile(file, {
-    maxSizeBytes: 5 * 1024 * 1024,
-    allowedMimeTypes: ['image/jpeg', 'image/png', 'image/webp'],
-  });
-  if (!validation.valid) throw new Error(validation.error);
-  const safeName = file.name.replace(/\s+/g, '-').replace(/[^a-zA-Z0-9._-]/g, '');
-  const objectName = `content/${Date.now()}-${Math.random().toString(36).slice(2)}-${safeName}`;
-  const { error } = await supabase.storage.from(CONTENT_IMAGE_BUCKET).upload(objectName, file, {
-    upsert: false,
-    contentType: file.type,
-  });
-  if (error) throw new Error(`Image upload failed: ${error.message}`);
-  return supabase.storage.from(CONTENT_IMAGE_BUCKET).getPublicUrl(objectName).data.publicUrl;
+  // Checks real file content and uses a random name (see uploadPublicImage).
+  return uploadPublicImage(file, 'content');
 }

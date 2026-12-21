@@ -1,6 +1,6 @@
 import React, { useState, useMemo, useRef, useEffect } from 'react';
 import { Product, Order, ViewMode, ProductCategory, Brand, StoreSettings, AdminRole } from '../types';
-import { uploadProductImages, supabase, decrementProductStock } from '../lib/supabase';
+import { uploadProductImages, supabase, recordInStoreSale, openPaymentProof, logAdminEvent, setStockLevel } from '../lib/supabase';
 import { downloadReceiptPdf, numberToWords } from '../lib/receiptPdf';
 import { friendlyError } from '../lib/friendlyError';
 import {
@@ -14,8 +14,13 @@ import {
 import { ClaimWarning, ContentManager } from './admin/ContentManager';
 import { StoreSettingsEditor } from './admin/StoreSettingsEditor';
 import { MembersPanel } from './admin/MembersPanel';
+import { useReauth } from './admin/MfaComponents';
+import { AuditLogPanel } from './admin/AuditLogPanel';
+import { csvCell, parseCsv } from '../lib/csv';
 
 const LOW_STOCK_THRESHOLD = 3;
+/** Admin passwords: at least 12 characters with letters and numbers. */
+const STRONG_PASSWORD = /^(?=.*[A-Za-z])(?=.*\d).{12,72}$/;
 
 type CropSelection = { x: number; y: number; width: number; height: number };
 
@@ -139,7 +144,7 @@ interface AdminScreenProps {
   onDeleteProduct: (productId: string) => void;
   onRestoreProduct?: (productId: string) => void;
   onCancelOrder: (orderId: string) => void;
-  onDeleteOrder: (orderId: string) => void;
+  onDeleteOrder: (orderId: string) => Promise<void>;
   onNavigate: (view: ViewMode) => void;
   onLogout?: () => void;
   onNotify?: (message: string) => void;
@@ -245,13 +250,11 @@ function exportCSV(rows: Record<string, any>[], filename: string) {
     headers.join(','),
     ...rows.map((row) =>
       headers
-        .map((h) => {
-          const val = String(row[h] ?? '').replace(/"/g, '""');
-          return `"${val}"`;
-        })
+        .map((h) => csvCell(row[h]))
         .join(',')
     ),
   ].join('\n');
+  void logAdminEvent('export_csv', 'export', filename, { rows: rows.length });
   const blob = new Blob([`\uFEFF${csv}`], { type: 'text/csv;charset=utf-8;' });
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
@@ -346,23 +349,18 @@ export const AdminScreen: React.FC<AdminScreenProps> = ({
     setSaleSaving(true);
     setSaleError('');
     try {
-      const stockOk = await decrementProductStock(selectedSaleProduct.id, quantity);
-      if (!stockOk) throw new Error('Not enough stock available.');
-      const total = unitPrice * quantity;
-      const order: Order = {
-        id: `#ORD-${Math.floor(9000 + Math.random() * 1000)}`,
-        customerName: saleCustomer.trim() || 'Walk-in customer',
-        product: selectedSaleProduct.name,
+      // Stock, the order and the staff member who sold it are saved together;
+      // if any part fails, nothing is saved.
+      const row = await recordInStoreSale({
         productId: selectedSaleProduct.id,
-        total,
-        formattedTotal: `MWK ${total.toLocaleString()}`,
-        status: 'Paid',
-        date: new Date().toISOString().split('T')[0],
-        paymentMethod: 'in_store',
-        source: 'in_store',
-        originalCatalogPrice: selectedSaleProduct.price,
-      };
+        quantity,
+        unitPrice,
+        customerName: saleCustomer.trim() || undefined,
+      });
+      const order = { ...(row as unknown as Order), source: 'in_store' } as Order;
+      const total = Number(order.total);
       await onRecordInStoreSale(order);
+      void logAdminEvent('generate_receipt', 'order', order.id);
       downloadReceiptPdf({
         receiptNumber: order.id,
         date: order.date,
@@ -382,62 +380,50 @@ export const AdminScreen: React.FC<AdminScreenProps> = ({
     }
   };
 
-  useEffect(() => {
-    const fetchAdminUsers = async () => {
-      try {
-        const { data: { session } } = await supabase.auth.getSession();
-        const { data, error } = await supabase.functions.invoke('admin-users', { 
-          body: { action: 'list' },
-          headers: {
-            Authorization: `Bearer ${session?.access_token}`
-          }
-        });
-        if (!error && data?.users) {
-          setAdminUsers(data.users);
-        }
-      } catch (err) {
-        console.error('Failed to fetch admin users:', err);
+  const { run: withReauth, dialog: reauthDialog } = useReauth();
+
+  /** Calls the owner-only admin-users Edge Function and returns its JSON, throwing its error message. */
+  const callAdminUsers = async (body: Record<string, unknown>) => {
+    const { data, error } = await supabase.functions.invoke('admin-users', { body });
+    if (error) {
+      let message = error.message;
+      const context = (error as { context?: Response }).context;
+      if (context && typeof context.json === 'function') {
+        try {
+          const payload = await context.json();
+          if (payload?.error) message = payload.error;
+        } catch { /* keep generic message */ }
       }
-    };
-    fetchAdminUsers();
-  }, []);
+      throw new Error(message);
+    }
+    return data;
+  };
+
+  useEffect(() => {
+    if (!isOwner) return;
+    callAdminUsers({ action: 'list' })
+      .then((data) => { if (data?.users) setAdminUsers(data.users); })
+      .catch(() => { /* list is optional; errors show when acting */ });
+  }, [isOwner]);
 
   const handleCreateAdminUser = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newUserEmail || !newUserPassword) return;
+    if (!STRONG_PASSWORD.test(newUserPassword)) {
+      onNotify?.('⚠️ Use at least 12 characters, with letters and numbers.');
+      return;
+    }
     setManageUserLoading(true);
     try {
-      const { data: { session } } = await supabase.auth.getSession();
-      const { error } = await supabase.functions.invoke('admin-users', {
-        body: { action: 'create', email: newUserEmail, name: newUserName, password: newUserPassword, role: newUserRole },
-        headers: {
-          Authorization: `Bearer ${session?.access_token}`
-        }
-      });
-      if (error) {
-        let msg = error.message;
-        if (error.context && typeof error.context.json === 'function') {
-          try {
-            const body = await error.context.json();
-            if (body && body.error) msg = body.error;
-          } catch (_) {}
-        }
-        onNotify?.(`Failed to create admin user: ${msg}`);
-      } else {
-        onNotify?.(`Created admin user: ${newUserEmail}`);
-        setNewUserEmail('');
-        setNewUserName('');
-        setNewUserPassword('');
-        const { data } = await supabase.functions.invoke('admin-users', { 
-          body: { action: 'list' },
-          headers: {
-            Authorization: `Bearer ${session?.access_token}`
-          }
-        });
-        if (data?.users) setAdminUsers(data.users);
-      }
-    } catch (err: any) {
-      onNotify?.(`Error creating admin user: ${err?.message || err}`);
+      await withReauth(() => callAdminUsers({ action: 'create', email: newUserEmail, name: newUserName, password: newUserPassword, role: newUserRole }));
+      onNotify?.(`Created admin user: ${newUserEmail}. They will set up their authenticator app at first sign-in.`);
+      setNewUserEmail('');
+      setNewUserName('');
+      setNewUserPassword('');
+      const data = await callAdminUsers({ action: 'list' });
+      if (data?.users) setAdminUsers(data.users);
+    } catch (err) {
+      onNotify?.(`⚠️ Could not create the account: ${friendlyError(err)}`);
     }
     setManageUserLoading(false);
   };
@@ -445,43 +431,33 @@ export const AdminScreen: React.FC<AdminScreenProps> = ({
   const handleDeleteAdminUser = async (userId: string) => {
     setManageUserLoading(true);
     try {
-      const { data: { session } } = await supabase.auth.getSession();
-      const { error } = await supabase.functions.invoke('admin-users', { 
-        body: { action: 'delete', userId },
-        headers: {
-          Authorization: `Bearer ${session?.access_token}`
-        }
-      });
-      if (error) {
-        let msg = error.message;
-        if (error.context && typeof error.context.json === 'function') {
-          try {
-            const body = await error.context.json();
-            if (body && body.error) msg = body.error;
-          } catch (_) {}
-        }
-        onNotify?.(`Failed to delete user: ${msg}`);
-      } else {
-        onNotify?.(`Admin user removed`);
-        setAdminUsers((prev) => prev.filter((u) => u.user_id !== userId));
-      }
-    } catch (err: any) {
-      onNotify?.(`Error deleting user: ${err?.message || err}`);
+      await withReauth(() => callAdminUsers({ action: 'delete', userId }));
+      onNotify?.('Admin account removed. Their access stopped immediately.');
+      setAdminUsers((prev) => prev.filter((u) => u.user_id !== userId));
+    } catch (err) {
+      onNotify?.(`⚠️ Could not remove the account: ${friendlyError(err)}`);
     }
     setManageUserLoading(false);
   };
 
   const handleResetAdminPassword = async (userId: string) => {
-    if (resetPassword.length < 8) return onNotify?.('Password must be at least 8 characters.');
+    if (!STRONG_PASSWORD.test(resetPassword)) return onNotify?.('⚠️ Use at least 12 characters, with letters and numbers.');
     setManageUserLoading(true);
-    const { data: { session } } = await supabase.auth.getSession();
-    const { error } = await supabase.functions.invoke('admin-users', {
-      body: { action: 'reset_password', userId, password: resetPassword },
-      headers: { Authorization: `Bearer ${session?.access_token}` },
-    });
-    if (error) onNotify?.(`Failed to reset password: ${error.message}`);
-    else onNotify?.('Password reset successfully.');
+    try {
+      await withReauth(() => callAdminUsers({ action: 'reset_password', userId, password: resetPassword }));
+      onNotify?.('Password reset. They will be signed out everywhere.');
+    } catch (err) {
+      onNotify?.(`⚠️ Could not reset the password: ${friendlyError(err)}`);
+    }
     setResetUserId(null); setResetPassword(''); setManageUserLoading(false);
+  };
+
+  const handleConfirmDeleteOrder = async (orderId: string) => {
+    try {
+      await withReauth(() => onDeleteOrder(orderId));
+    } catch (err) {
+      onNotify?.(`⚠️ ${friendlyError(err)}`);
+    }
   };
 
   // ──────────────────────────────────────────────
@@ -691,20 +667,22 @@ export const AdminScreen: React.FC<AdminScreenProps> = ({
       setShowStockModal(false);
       return;
     }
-    updates.forEach(([productId, qty]) => {
-      const product = products.find((p) => p.id === productId);
-      if (product) {
-        const numQty = Number(qty);
-        onUpdateProduct({
-          ...product,
-          stockQuantity: numQty,
-          stockStatus: numQty <= 0 ? 'Out of Stock' : 'In Stock',
-        });
+    void (async () => {
+      const failures: string[] = [];
+      for (const [productId, qty] of updates) {
+        const product = products.find((p) => p.id === productId);
+        if (!product) continue;
+        try {
+          await setStockLevel(productId, Math.max(0, Math.floor(Number(qty))), Number(product.stockQuantity ?? 0));
+        } catch (error) {
+          failures.push(`${product.name}: ${friendlyError(error)}`);
+        }
       }
-    });
+      if (failures.length) onNotify?.(`⚠️ ${failures.join(' ')}`);
+    })();
     setStockEdits({});
     setShowStockModal(false);
-    onNotify?.('✅ Stock levels updated!');
+    onNotify?.('Saving stock levels…');
   };
 
   // ──────────────────────────────────────────────
@@ -714,40 +692,61 @@ export const AdminScreen: React.FC<AdminScreenProps> = ({
     const file = e.target.files?.[0];
     if (!file) return;
     const reader = new FileReader();
+    if (file.size > 2 * 1024 * 1024) {
+      onNotify?.('⚠️ CSV files must be under 2 MB.');
+      e.target.value = '';
+      return;
+    }
     reader.onload = (ev) => {
-      const text = ev.target?.result as string;
-      const lines = text.split('\n').filter(Boolean);
-      if (lines.length < 2) {
+      let rows: string[][];
+      try {
+        rows = parseCsv(String(ev.target?.result ?? ''), 501);
+      } catch (error) {
+        onNotify?.(`⚠️ ${error instanceof Error ? error.message : 'Could not read the CSV file.'}`);
+        return;
+      }
+      if (rows.length < 2) {
         onNotify?.('⚠️ CSV must have a header row and at least one data row.');
         return;
       }
-      const headers = lines[0].split(',').map((h) => h.trim().replace(/"/g, ''));
+      const headers = rows[0].map((h) => h.trim());
+      const allowedCategories = new Set<string>(PRODUCT_CATEGORIES);
       let imported = 0;
-      for (let i = 1; i < lines.length; i++) {
-        const vals = lines[i].split(',').map((v) => v.trim().replace(/"/g, ''));
+      const skipped: number[] = [];
+      for (let i = 1; i < rows.length; i++) {
         const row: Record<string, string> = {};
-        headers.forEach((h, idx) => { row[h] = vals[idx] || ''; });
-        if (!row.name || !row.price) continue;
+        headers.forEach((h, idx) => { row[h] = (rows[i][idx] || '').trim(); });
+        const name = row.name?.slice(0, 160);
+        const price = Number(row.price);
+        const stock = Number(row.stockQuantity || row.stock_quantity || 0);
+        const image = row.image || '';
+        // Reject rows that are not plain, sensible product data.
+        if (!name || !Number.isFinite(price) || price <= 0 || price >= 1e9
+          || !Number.isInteger(stock) || stock < 0 || stock > 1e6
+          || (image && !/^https:\/\/[^\s"'<>]+$/i.test(image))) {
+          skipped.push(i + 1);
+          continue;
+        }
         const prod: Product = {
           id: `import-${Date.now()}-${i}`,
-          name: row.name,
-          brand: (row.brand as Brand) || 'Other',
-          price: Number(row.price) || 0,
-          formattedPrice: `MWK ${Number(row.price || 0).toLocaleString()}`,
+          name: name.replace(/^[=+\-@]+/, ''),
+          brand: ((row.brand || 'Other').slice(0, 80)) as Brand,
+          price,
+          formattedPrice: `MWK ${price.toLocaleString()}`,
           ram: '',
           ssd: '',
           condition: 'New',
-          image: row.image || '',
-          stockQuantity: Number(row.stockQuantity || row.stock_quantity || 0),
-          stockStatus: row.stockStatus || 'In Stock',
-          category: (row.category as ProductCategory) || 'Uncategorized',
-          description: row.description || '',
+          image,
+          stockQuantity: stock,
+          stockStatus: stock > 0 ? 'In Stock' : 'Out of Stock',
+          category: (allowedCategories.has(row.category) ? row.category : 'Uncategorized') as ProductCategory,
+          description: (row.description || '').slice(0, 5000),
           is_active: true,
         };
         onAddProduct(prod);
         imported++;
       }
-      onNotify?.(`✅ Imported ${imported} product(s) from CSV.`);
+      onNotify?.(`✅ Imported ${imported} product(s) from CSV.${skipped.length ? ` Skipped invalid row(s): ${skipped.slice(0, 10).join(', ')}${skipped.length > 10 ? '…' : ''}.` : ''}`);
     };
     reader.readAsText(file);
     e.target.value = '';
@@ -769,6 +768,7 @@ export const AdminScreen: React.FC<AdminScreenProps> = ({
     try {
       const linkedProduct = ord.productId ? products.find((product) => product.id === ord.productId) : undefined;
       const purpose = linkedProduct?.name || ord.product || 'Product purchase';
+      void logAdminEvent('generate_receipt', 'order', ord.id);
       downloadReceiptPdf({
         receiptNumber: ord.id,
         date: ord.date || new Date().toISOString().split('T')[0],
@@ -807,6 +807,7 @@ export const AdminScreen: React.FC<AdminScreenProps> = ({
   // ──────────────────────────────────────────────
   return (
     <div className="min-h-screen bg-surface-container-low text-on-surface flex flex-col md:flex-row">
+      {reauthDialog}
       {/* Sidebar */}
       <aside className="w-full md:w-64 bg-surface-container-lowest border-r border-outline-variant/40 p-stack-md flex flex-col justify-between shrink-0">
         <div>
@@ -1118,16 +1119,18 @@ export const AdminScreen: React.FC<AdminScreenProps> = ({
                           <StatusBadge status={ord.status} />
                         </td>
                         <td className="py-3.5 px-4">
-                          {ord.source === 'in_store' ? <span className="inline-flex items-center gap-1 bg-emerald-50 text-emerald-700 px-2 py-1 rounded-md text-xs font-bold"><span className="material-symbols-outlined text-[14px]">storefront</span>Paid in store</span> : ord.paymentProofUrl ? (
-                            <a
-                              href={ord.paymentProofUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="inline-flex items-center gap-1 bg-blue-50 text-blue-700 px-2 py-1 rounded-md text-xs font-bold hover:bg-blue-100 transition-colors"
-                            >
-                              <span className="material-symbols-outlined text-[14px]">visibility</span>
-                              View
-                            </a>
+                          {ord.source === 'in_store' ? <span className="inline-flex items-center gap-1 bg-emerald-50 text-emerald-700 px-2 py-1 rounded-md text-xs font-bold"><span className="material-symbols-outlined text-[14px]">storefront</span>Paid in store</span> : (ord.payment_proof_path || ord.paymentProofUrl) ? (
+                            <span className="inline-flex flex-col items-start gap-1">
+                              <button
+                                type="button"
+                                onClick={() => openPaymentProof(ord).catch((error) => onNotify?.(`⚠️ ${friendlyError(error)}`))}
+                                className="inline-flex items-center gap-1 bg-blue-50 text-blue-700 px-2 py-1 rounded-md text-xs font-bold hover:bg-blue-100 transition-colors"
+                              >
+                                <span className="material-symbols-outlined text-[14px]">visibility</span>
+                                View
+                              </button>
+                              {ord.payment_reference && <span className="text-[10px] font-mono text-on-surface-variant" title="Transaction ID: check it in your Airtel / Mpamba / bank statement">Txn {ord.payment_reference}</span>}
+                            </span>
                           ) : (
                             <span className="inline-flex items-center gap-1 bg-amber-50 text-amber-700 px-2 py-1 rounded-md text-xs font-bold">
                               <span className="material-symbols-outlined text-[14px]">pending</span>
@@ -1422,16 +1425,19 @@ export const AdminScreen: React.FC<AdminScreenProps> = ({
                         <StatusBadge status={ord.status} />
                       </td>
                       <td className="py-3.5 px-4">
-                        {ord.source === 'in_store' ? <span className="inline-flex items-center gap-1 bg-emerald-50 text-emerald-700 px-2 py-1 rounded-md text-xs font-bold"><span className="material-symbols-outlined text-[14px]">storefront</span>Paid in store</span> : ord.paymentProofUrl ? (
-                          <a
-                            href={ord.paymentProofUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1 bg-blue-50 text-blue-700 px-2 py-1 rounded-md text-xs font-bold hover:bg-blue-100 transition-colors"
-                          >
+                        {ord.source === 'in_store' ? <span className="inline-flex items-center gap-1 bg-emerald-50 text-emerald-700 px-2 py-1 rounded-md text-xs font-bold"><span className="material-symbols-outlined text-[14px]">storefront</span>Paid in store</span> : (ord.payment_proof_path || ord.paymentProofUrl) ? (
+                          <span className="inline-flex flex-col items-start gap-1">
+                            <button
+                              type="button"
+                              onClick={() => openPaymentProof(ord).catch((error) => onNotify?.(`⚠️ ${friendlyError(error)}`))}
+                              className="inline-flex items-center gap-1 bg-blue-50 text-blue-700 px-2 py-1 rounded-md text-xs font-bold hover:bg-blue-100 transition-colors"
+                            >
                             <span className="material-symbols-outlined text-[14px]">visibility</span>
-                            View Proof
-                          </a>
+                              View Proof
+                            </button>
+                            {ord.payment_reference && <span className="text-[10px] font-mono text-on-surface-variant" title="Transaction ID: check it in your Airtel / Mpamba / bank statement">Txn {ord.payment_reference}</span>}
+                            {ord.payment_recipient?.accountNumber && <span className="text-[10px] text-on-surface-variant">Paid to {ord.payment_recipient.label} {ord.payment_recipient.accountNumber}</span>}
+                          </span>
                         ) : (
                           <span className="inline-flex items-center gap-1 bg-amber-50 text-amber-700 px-2 py-1 rounded-md text-xs font-bold">
                             <span className="material-symbols-outlined text-[14px]">pending</span>
@@ -1536,6 +1542,7 @@ export const AdminScreen: React.FC<AdminScreenProps> = ({
           <div className="space-y-6 max-w-3xl">
 
             <StoreSettingsEditor onNotify={onNotify} />
+            <AuditLogPanel />
 
             {/* Data & Export */}
             <div className="bg-surface-container-lowest rounded-2xl border border-outline-variant/30 p-margin-desktop shadow-sm">
@@ -1621,7 +1628,9 @@ export const AdminScreen: React.FC<AdminScreenProps> = ({
                       required
                       value={newUserPassword}
                       onChange={(e) => setNewUserPassword(e.target.value)}
-                      placeholder="••••••••"
+                      minLength={12}
+                      autoComplete="new-password"
+                      placeholder="12+ characters, letters and numbers"
                       className="w-full p-2.5 rounded-xl border border-outline-variant bg-white text-on-surface text-xs focus:outline-none focus:ring-2 focus:ring-primary"
                     />
                   </div>
@@ -1652,7 +1661,7 @@ export const AdminScreen: React.FC<AdminScreenProps> = ({
                         <span className="text-xs font-bold text-on-surface">{user.name || user.email} <span className="text-[10px] uppercase text-on-surface-variant">({user.role || 'staff'})</span></span>
                       </div>
                       <div className="flex items-center gap-2">
-                      {resetUserId === user.user_id && <input type="password" minLength={8} value={resetPassword} onChange={(e) => setResetPassword(e.target.value)} placeholder="New password" className="w-28 p-1.5 rounded-lg border text-xs" />}
+                      {resetUserId === user.user_id && <input type="password" minLength={12} value={resetPassword} onChange={(e) => setResetPassword(e.target.value)} placeholder="New password" className="w-28 p-1.5 rounded-lg border text-xs" />}
                       <button onClick={() => resetUserId === user.user_id ? handleResetAdminPassword(user.user_id) : setResetUserId(user.user_id)} disabled={manageUserLoading} className="text-primary p-1 rounded hover:bg-primary/10 disabled:opacity-50" title="Reset password"><span className="material-symbols-outlined text-[18px]">key</span></button>
                       <button
                         onClick={() => handleDeleteAdminUser(user.user_id)}
@@ -1976,7 +1985,7 @@ export const AdminScreen: React.FC<AdminScreenProps> = ({
             <p className="text-sm text-on-surface-variant mb-6">Order <strong className="text-on-surface">{orderDeleteConfirm.id}</strong> for <strong className="text-on-surface">{orderDeleteConfirm.customerName || 'this customer'}</strong> will be permanently removed.</p>
             <div className="flex gap-2">
               <button onClick={() => setOrderDeleteConfirm(null)} className="flex-1 border border-outline-variant text-on-surface py-2.5 rounded-xl font-bold text-sm hover:bg-surface-container">Keep Order</button>
-              <button onClick={() => { onDeleteOrder(orderDeleteConfirm.id); setOrderDeleteConfirm(null); }} className="flex-1 bg-red-600 text-white py-2.5 rounded-xl font-bold text-sm hover:bg-red-700">Remove Order</button>
+              <button onClick={() => { void handleConfirmDeleteOrder(orderDeleteConfirm.id); setOrderDeleteConfirm(null); }} className="flex-1 bg-red-600 text-white py-2.5 rounded-xl font-bold text-sm hover:bg-red-700">Remove Order</button>
             </div>
           </div>
         </div>

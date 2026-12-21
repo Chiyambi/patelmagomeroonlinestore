@@ -25,7 +25,7 @@ function authErrorMessage(error: unknown): string {
   const message = (error as { message?: string })?.message || '';
   if (/invalid login credentials/i.test(message)) return 'Wrong email or password.';
   if (/email not confirmed/i.test(message)) return 'Please confirm your email first. Check your inbox for the link we sent.';
-  if (/password should be at least/i.test(message)) return 'Your password must be at least 8 characters.';
+  if (/password should be at least/i.test(message)) return 'Use at least 10 characters, including letters and numbers.';
   if (/rate limit|too many/i.test(message)) return 'Too many attempts. Please wait a few minutes and try again.';
   if (/already (registered|exists)/i.test(message)) return 'An account with this email already exists. Please sign in instead.';
   return message || friendlyError(error);
@@ -67,8 +67,8 @@ export const RegisterScreen: React.FC = () => {
   const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
     setError('');
-    if (password.length < 8) {
-      setError('Your password must be at least 8 characters.');
+    if (password.length < 10 || !/[A-Za-z]/.test(password) || !/\d/.test(password)) {
+      setError('Use at least 10 characters, including letters and numbers.');
       return;
     }
     const code = normalizeReferralCode(referralCode);
@@ -143,8 +143,8 @@ export const RegisterScreen: React.FC = () => {
         </div>
         <label className="block">
           <span className={labelClass}>Password</span>
-          <input required type="password" minLength={8} autoComplete="new-password" className={inputClass} value={password} onChange={(e) => setPassword(e.target.value)} />
-          <span className="text-xs text-on-surface-variant">At least 8 characters.</span>
+          <input required type="password" minLength={10} autoComplete="new-password" className={inputClass} value={password} onChange={(e) => setPassword(e.target.value)} />
+          <span className="text-xs text-on-surface-variant">At least 10 characters, with letters and numbers.</span>
         </label>
         <label className="block">
           <span className={labelClass}>Referral code (optional)</span>
@@ -255,8 +255,8 @@ export const ResetPasswordScreen: React.FC = () => {
   const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
     setError('');
-    if (password.length < 8) {
-      setError('Your password must be at least 8 characters.');
+    if (password.length < 10 || !/[A-Za-z]/.test(password) || !/\d/.test(password)) {
+      setError('Use at least 10 characters, including letters and numbers.');
       return;
     }
     setBusy(true);
@@ -280,7 +280,7 @@ export const ResetPasswordScreen: React.FC = () => {
         <form onSubmit={handleSubmit} className={`${formCard} space-y-4`}>
           <label className="block">
             <span className={labelClass}>New password</span>
-            <input required type="password" minLength={8} autoComplete="new-password" className={inputClass} value={password} onChange={(e) => setPassword(e.target.value)} />
+            <input required type="password" minLength={10} autoComplete="new-password" className={inputClass} value={password} onChange={(e) => setPassword(e.target.value)} />
           </label>
           {error && <p className="text-sm font-bold text-error" role="alert">{error}</p>}
           <button type="submit" disabled={busy} className="w-full bg-primary text-on-primary py-3.5 rounded-xl font-bold disabled:opacity-60">

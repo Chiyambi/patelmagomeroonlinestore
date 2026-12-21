@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { CartItem, Product, StoreSettings } from '../types';
-import { uploadPaymentProofFile } from '../lib/supabase';
+import { placeOrder, PlacedOrder, uploadPaymentProofFile } from '../lib/supabase';
+import { friendlyError } from '../lib/friendlyError';
 import { validateUploadFile } from '../lib/uploadValidation';
 import { MALAWI_DISTRICTS } from '../lib/districts';
 import { getRememberedReferralCode, lookupReferralCode, normalizeReferralCode, useMember } from '../lib/members';
@@ -12,18 +13,8 @@ interface CheckoutModalProps {
   singleProduct?: Product | null;
   cartItems?: CartItem[];
   cartTotalMWK?: number;
-  onOrderSuccess: (orderData: {
-    orderId: string;
-    customerName: string;
-    product: string;
-    productId?: string;
-    total: number;
-    phoneNumber: string;
-    district: string;
-    paymentMethod?: 'airtel' | 'mpamba' | 'bank' | string;
-    paymentProofUrl?: string;
-    referralCode?: string;
-  }) => void;
+  /** Called after the database has created the order. */
+  onOrderSuccess: (order: PlacedOrder) => void;
   defaultMethod?: string;
   settings: StoreSettings;
 }
@@ -53,7 +44,8 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
   const [uploadError, setUploadError] = useState('');
   const [isProcessing, setIsProcessing] = useState(false);
   const [orderRef, setOrderRef] = useState('');
-  const [proofUrl, setProofUrl] = useState('');
+  const [paymentReference, setPaymentReference] = useState('');
+  const [confirmedTotal, setConfirmedTotal] = useState<string>('');
   const [soldOutError, setSoldOutError] = useState('');
 
   // Customer Contact Details
@@ -85,7 +77,8 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     // Reset state when modal opens
     setCheckoutStep(1);
     setOrderRef('');
-    setProofUrl('');
+    setConfirmedTotal('');
+    setPaymentReference('');
     setReceiptFile(null);
     setUploadError('');
     setSoldOutError('');
@@ -140,39 +133,42 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       return;
     }
 
+    const reference = paymentReference.replace(/\s+/g, '').toUpperCase();
+    if (!/^[A-Z0-9][A-Z0-9./_-]{3,39}$/.test(reference)) {
+      setUploadError('Enter the transaction ID from your payment confirmation SMS or bank slip.');
+      return;
+    }
+
     setUploadError('');
     setSoldOutError('');
     setIsProcessing(true);
 
     try {
-      const uploadedProofUrl = await uploadPaymentProofFile(receiptFile);
-      // Unique enough to never collide in practice (the old 1,000-value range did).
-      const ref = `ORD-${Date.now().toString(36).toUpperCase()}${Math.floor(Math.random() * 1296).toString(36).toUpperCase().padStart(2, '0')}`;
-      setOrderRef(ref);
-      setProofUrl(uploadedProofUrl);
-      setIsProcessing(false);
-      setCheckoutStep(3);
-
-      const finalCustomer = customerName.trim();
-      const finalPhone = normalizedPhone;
-      const finalDistrict = district.trim();
-
-      onOrderSuccess({
-        orderId: ref,
-        customerName: finalCustomer,
-        product: productName,
-        productId,
-        total: salePrice,
-        phoneNumber: finalPhone,
-        district: finalDistrict,
+      const proofPath = await uploadPaymentProofFile(receiptFile);
+      // The database works out prices and the total, checks stock, and refuses
+      // a transaction ID or proof that was already used.
+      const order = await placeOrder({
+        items: singleProduct
+          ? [{ product_id: singleProduct.id, quantity: 1 }]
+          : cartItems.map((item) => ({ product_id: item.product.id, quantity: item.quantity })),
+        customerName: customerName.trim(),
+        phone: normalizedPhone,
+        district: district.trim(),
         paymentMethod,
-        paymentProofUrl: uploadedProofUrl,
+        paymentReference: reference,
+        proofPath,
         referralCode: normalizeReferralCode(referralCode) || undefined,
       });
-    } catch (error: any) {
+      setOrderRef(order.id);
+      setConfirmedTotal(order.formattedTotal);
+      setCheckoutStep(3);
+      onOrderSuccess(order);
+    } catch (error) {
+      const message = friendlyError(error);
+      if (/stock|available/i.test(message)) setSoldOutError(message);
+      else setUploadError(message);
+    } finally {
       setIsProcessing(false);
-      console.error('[Checkout] Payment upload failed:', error);
-      setUploadError('Something went wrong while uploading your payment proof. Please try again or contact us on WhatsApp.');
     }
   };
 
@@ -194,7 +190,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
             </div>
             <h3 className="text-headline-md font-bold text-on-surface">Payment Proof Submitted</h3>
             <p className="text-sm text-on-surface-variant max-w-sm mx-auto">
-              Your proof of payment for <strong className="text-primary font-bold">MWK {totalAmount.toLocaleString()}</strong> is now pending admin verification. A receipt will be available once payment is confirmed.
+              Your proof of payment for <strong className="text-primary font-bold">{confirmedTotal || `MWK ${totalAmount.toLocaleString()}`}</strong> is now pending admin verification. A receipt will be available once payment is confirmed.
             </p>
             <div className="bg-surface-container p-4 rounded-2xl border border-outline-variant/40 text-left text-xs space-y-2">
               <div className="flex justify-between gap-3">
@@ -209,11 +205,6 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                 <span className="text-on-surface-variant">Proof Upload:</span>
                 <span className="font-bold text-on-surface">{receiptFile?.name || 'Uploaded'}</span>
               </div>
-              {proofUrl && (
-                <div className="break-all text-[11px] text-on-surface-variant">
-                  <span className="font-bold text-on-surface">Stored:</span> {proofUrl}
-                </div>
-              )}
             </div>
             <div className="grid grid-cols-2 gap-3 mt-3">
               <button
@@ -458,6 +449,23 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                 )}
               </div>
 
+              {/* Transaction ID (stops one payment being used for two orders) */}
+              <div className="rounded-2xl border border-outline-variant/50 bg-surface-container-low p-4">
+                <label htmlFor="payment-reference" className="block text-xs font-bold text-on-surface mb-2">
+                  Transaction ID
+                </label>
+                <input
+                  id="payment-reference"
+                  required
+                  value={paymentReference}
+                  onChange={(e) => { setPaymentReference(e.target.value.slice(0, 40)); setUploadError(''); }}
+                  placeholder="e.g. CI231221.1530.A12345"
+                  autoComplete="off"
+                  className="w-full bg-surface-container-lowest border border-outline-variant rounded-lg p-2.5 text-sm font-mono uppercase focus:outline-none focus:ring-2 focus:ring-primary"
+                />
+                <p className="text-[11px] text-on-surface-variant mt-1">Copy it from the confirmation SMS (Airtel Money / Mpamba) or from your bank slip.</p>
+              </div>
+
               {/* Upload payment proof */}
               <div className="rounded-2xl border border-outline-variant/50 bg-surface-container-low p-4">
                 <label className="block text-xs font-bold text-on-surface mb-2">
@@ -470,7 +478,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                   <input
                     id="proof-file-input"
                     type="file"
-                    accept="image/*,.pdf"
+                    accept="image/jpeg,image/png,image/webp,application/pdf"
                     onChange={(e) => {
                       const selectedFile = e.target.files?.[0] ?? null;
                       setReceiptFile(selectedFile);
@@ -499,7 +507,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                     </button>
                     <button
                       type="submit"
-                      disabled={!receiptFile || !!soldOutError}
+                      disabled={!receiptFile || !paymentReference.trim() || !!soldOutError || isProcessing}
                       className="w-full bg-primary text-on-primary py-3.5 rounded-xl font-label-bold text-base hover:brightness-110 active:scale-95 transition-all shadow-md disabled:opacity-50 disabled:cursor-not-allowed"
                     >
                       Complete Order

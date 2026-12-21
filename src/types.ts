@@ -68,6 +68,18 @@ export interface Order {
   referrer_id?: string | null;
   /** Registered member who placed the order, if signed in. */
   customer_user_id?: string | null;
+  /** Items with the prices the database charged: [{ product_id, name, quantity, unit_price }]. */
+  items?: Array<{ product_id: string; name: string; quantity: number; unit_price: number }> | null;
+  currency?: string;
+  /** Transaction ID the customer copied from their payment confirmation. */
+  payment_reference?: string | null;
+  /** Private storage path of the payment proof (payments/<uuid>.<ext>). */
+  payment_proof_path?: string | null;
+  /** Account the customer was told to pay, as shown at checkout. */
+  payment_recipient?: { label?: string; accountNumber?: string; accountName?: string } | null;
+  created_by?: string | null;
+  verified_by?: string | null;
+  verified_at?: string | null;
 }
 
 export interface Member {

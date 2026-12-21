@@ -18,8 +18,7 @@ import { AdminLoginScreen } from './components/AdminLoginScreen';
 import { CartDrawer } from './components/CartDrawer';
 import { CheckoutModal } from './components/CheckoutModal';
 import { ReceiptGenerator } from './components/ReceiptGenerator';
-import { supabase, checkSupabaseConnection, restoreProductStock, decrementProductStock } from './lib/supabase';
-import { pushDataToSupabase } from './lib/supabaseSync';
+import { supabase, checkSupabaseConnection, reviewOrder, cancelOrder, deleteOrder, setStockLevel, logAdminEvent } from './lib/supabase';
 import { friendlyError } from './lib/friendlyError';
 import { getProductSpecs } from './lib/productSpecs';
 import { useStoreSettings } from './lib/storeSettings';
@@ -96,7 +95,6 @@ export default function App() {
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(null);
   const [supabaseConnected, setSupabaseConnected] = useState<boolean>(false);
   const [supabaseStatusMsg, setSupabaseStatusMsg] = useState<string>('Connecting to system database...');
-  const [isPushing, setIsPushing] = useState<boolean>(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const toastTimeoutRef = useRef<number | null>(null);
 
@@ -123,12 +121,12 @@ export default function App() {
         const { data: { session } } = await supabase.auth.getSession();
         if (!session) return;
 
-        const { data: profile, error } = await supabase.from('admin_users').select('role').eq('user_id', session.user.id).maybeSingle();
-        if (active && !error && profile) {
-          setAdminRole(profile.role === 'owner' ? 'owner' : 'staff');
+        // The database decides: admin account AND multi-factor sign-in complete.
+        const { data: status, error } = await supabase.rpc('admin_status');
+        if (active && !error && status?.has_access) {
+          setAdminRole(status.role === 'owner' ? 'owner' : 'staff');
           setIsAdminAuthenticated(true);
         }
-        if (error) await supabase.auth.signOut();
       } catch (error) {
         console.error('Admin session restore error:', error);
       }
@@ -138,8 +136,35 @@ export default function App() {
     return () => { active = false; };
   }, []);
 
+  // Admin sessions end after 30 minutes without activity, and immediately if
+  // the session is signed out elsewhere (e.g. the account was removed).
+  useEffect(() => {
+    if (!isAdminAuthenticated) return;
+    const IDLE_MS = 30 * 60 * 1000;
+    let timer = window.setTimeout(() => handleAdminLogout(), IDLE_MS);
+    const reset = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => handleAdminLogout(), IDLE_MS);
+    };
+    const events = ['mousedown', 'keydown', 'touchstart', 'scroll'] as const;
+    events.forEach((name) => window.addEventListener(name, reset, { passive: true }));
+    const { data: subscription } = supabase.auth.onAuthStateChange((event) => {
+      if (event === 'SIGNED_OUT') {
+        setIsAdminAuthenticated(false);
+        setAdminRole(null);
+        setOrders([]);
+      }
+    });
+    return () => {
+      window.clearTimeout(timer);
+      events.forEach((name) => window.removeEventListener(name, reset));
+      subscription.subscription.unsubscribe();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isAdminAuthenticated]);
+
   const handleAdminLogout = () => {
-    void supabase.auth.signOut();
+    void logAdminEvent('admin_sign_out').finally(() => supabase.auth.signOut());
     setIsAdminAuthenticated(false);
     setAdminRole(null);
     setOrders([]);
@@ -161,13 +186,6 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState('');
 
   // Manual Trigger to Push Data to System Database
-  const handlePushToSupabase = async () => {
-    setIsPushing(true);
-    notify('Syncing all products & orders with system database...');
-    const res = await pushDataToSupabase(products, orders);
-    setIsPushing(false);
-    notify(res.message);
-  };
 
   // Storefront computed view: only active products
   const activeProducts = useMemo(
@@ -393,11 +411,19 @@ export default function App() {
   };
 
   const handleUpdateProduct = async (updated: Product) => {
+    const previous = products.find((p) => p.id === updated.id);
     // Optimistic update
     setProducts((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
     if (selectedProduct?.id === updated.id) setSelectedProduct(updated);
 
     try {
+      // Stock only changes through the database's stock function, which refuses
+      // the change if an order or another admin changed stock in the meantime.
+      const newStock = Number(updated.stockQuantity ?? 0);
+      const oldStock = Number(previous?.stockQuantity ?? 0);
+      if (previous && newStock !== oldStock) {
+        await setStockLevel(updated.id, newStock, oldStock);
+      }
       const { error } = await supabase
         .from('products')
         .update({
@@ -416,9 +442,6 @@ export default function App() {
           image: updated.image || null,
           galleryImages: updated.galleryImages || [],
           description: updated.description || null,
-          stockStatus: updated.stockStatus || 'In Stock',
-          stockQuantity: updated.stockQuantity ?? 0,
-          stock_quantity: updated.stockQuantity ?? 0,
           category: updated.category || 'Uncategorized',
           is_active: updated.is_active !== false,
           is_featured: updated.is_featured || false,
@@ -468,158 +491,48 @@ export default function App() {
   // Order handlers
   // ============================================================
 
-  const handleOrderSuccess = async (orderData: {
-    orderId: string;
-    customerName: string;
-    product: string;
-    productId?: string;
-    total: number;
-    phoneNumber: string;
-    district: string;
-    paymentMethod: 'airtel' | 'mpamba' | 'bank' | string;
-    paymentProofUrl?: string;
-    referralCode?: string;
-  }) => {
-    const newOrder: Order = {
-      id: orderData.orderId,
-      customerName: orderData.customerName,
-      product: orderData.product,
-      productId: orderData.productId,
-      total: orderData.total,
-      formattedTotal: `MWK ${orderData.total.toLocaleString()}`,
-      status: 'Pending Verification',
-      date: new Date().toISOString().split('T')[0],
-      phoneNumber: orderData.phoneNumber,
-      district: orderData.district,
-      paymentMethod: orderData.paymentMethod,
-      paymentProofUrl: orderData.paymentProofUrl,
-      source: 'online',
-    };
-
-    setOrders((prev) => [newOrder, ...prev]);
-
-    // Save to Supabase
-    try {
-      const { error: orderInsertError } = await supabase.from('orders').insert([{
-        id: newOrder.id,
-        customerName: newOrder.customerName,
-        product: newOrder.product,
-        productId: newOrder.productId || null,
-        total: newOrder.total,
-        formattedTotal: newOrder.formattedTotal,
-        status: newOrder.status,
-        date: newOrder.date,
-        phoneNumber: newOrder.phoneNumber || null,
-        district: newOrder.district || null,
-        paymentMethod: newOrder.paymentMethod || null,
-        paymentProofUrl: newOrder.paymentProofUrl || null,
-        source: newOrder.source || 'online',
-        original_catalog_price: newOrder.originalCatalogPrice || null,
-        // The database checks the code and decides who gets referral credit.
-        referral_code: orderData.referralCode || null,
-      }]);
-      if (orderInsertError) {
-        console.error('Customer order save failed:', orderInsertError);
-        notify(`⚠️ Order could not be saved: ${friendlyError(orderInsertError)}`);
-      }
-    } catch (e) {
-      console.warn('Supabase order insert skipped:', e);
-    }
-
+  // The order itself is created by the database (place_order) inside the checkout.
+  const handleOrderSuccess = () => {
     if (!checkoutSingleProduct) {
       setCart([]);
     }
   };
 
+  const refreshOrder = (row: Record<string, unknown> | null | undefined) => {
+    if (!row || typeof row.id !== 'string') return;
+    const next = { ...(row as unknown as Order), source: (row.source as string) || 'online' };
+    setOrders((previous) => previous.map((item) => (item.id === next.id ? { ...item, ...next } : item)));
+  };
+
   const handleReviewOrder = async (orderId: string, action: 'approve' | 'reject') => {
-    const order = orders.find((item) => item.id === orderId);
-    if (!order) return;
-
-    const nextStatus: Order['status'] = action === 'approve' ? 'Paid' : 'Rejected';
-    const previousStatus = order.status;
-
-    setOrders((previous) => previous.map((item) => (item.id === orderId ? { ...item, status: nextStatus } : item)));
-
     try {
-      const { error } = await supabase.from('orders').update({ status: nextStatus }).eq('id', orderId);
-      if (error) throw error;
-
-      if (action === 'approve' && order.productId) {
-        const stockUpdated = await decrementProductStock(order.productId, 1);
-        if (!stockUpdated) {
-          await supabase.from('orders').update({ status: previousStatus }).eq('id', orderId);
-          setOrders((previous) => previous.map((item) => (item.id === orderId ? { ...item, status: previousStatus } : item)));
-          notify(`Approval could not be completed because stock is no longer available for ${order.product}.`);
-          return;
-        }
-      }
-
+      // Status and stock change together in one database transaction.
+      const row = await reviewOrder(orderId, action);
+      refreshOrder(row);
       notify(action === 'approve' ? `Order ${orderId} approved. Receipt is now available.` : `Order ${orderId} rejected.`);
-    } catch (error: any) {
-      setOrders((previous) => previous.map((item) => (item.id === orderId ? { ...item, status: previousStatus } : item)));
+    } catch (error) {
       notify(`⚠️ ${friendlyError(error)}`);
     }
   };
 
-  const handleRecordInStoreSale = async (order: Order) => {
+  const handleRecordInStoreSale = (order: Order) => {
     setOrders((previous) => [order, ...previous.filter((item) => item.id !== order.id)]);
-    const { error } = await supabase.from('orders').insert([{
-      id: order.id,
-      customerName: order.customerName,
-      product: order.product,
-      productId: order.productId || null,
-      total: order.total,
-      formattedTotal: order.formattedTotal,
-      status: order.status,
-      date: order.date,
-      paymentMethod: order.paymentMethod,
-      source: order.source,
-      original_catalog_price: order.originalCatalogPrice ?? null,
-    }]);
-    if (error) throw new Error(error.message);
   };
 
-  // Bug #6/#20 fix: handleCancelOrder — marks Cancelled, restores stock
   const handleCancelOrder = async (orderId: string) => {
-    const order = orders.find((o) => o.id === orderId);
-    if (!order) return;
-
-    // Optimistic update
-    setOrders((prev) =>
-      prev.map((o) => (o.id === orderId ? { ...o, status: 'Cancelled' as const } : o))
-    );
-
     try {
-      await supabase.from('orders').update({ status: 'Cancelled' }).eq('id', orderId);
-
-      // Restore stock if we know the productId
-      if (order.productId) {
-        const restored = await restoreProductStock(order.productId, 1);
-        if (restored) {
-          notify(`Order ${orderId} cancelled. Stock restored for ${order.product}.`);
-        } else {
-          notify(`Order ${orderId} cancelled (stock restore skipped — product not found).`);
-        }
-      } else {
-        notify(`Order ${orderId} cancelled.`);
-      }
-    } catch (e: any) {
+      // Returns stock automatically if the order had been paid.
+      const row = await cancelOrder(orderId);
+      refreshOrder(row);
+      notify(`Order ${orderId} cancelled.`);
+    } catch (e) {
       notify(`⚠️ ${friendlyError(e)}`);
-      setOrders((prev) =>
-        prev.map((o) => (o.id === orderId ? { ...o, status: order.status } : o))
-      );
     }
   };
 
   const handleDeleteOrder = async (orderId: string) => {
-    const previousOrders = orders;
+    await deleteOrder(orderId);
     setOrders((current) => current.filter((order) => order.id !== orderId));
-    const { error } = await supabase.from('orders').delete().eq('id', orderId);
-    if (error) {
-      setOrders(previousOrders);
-      notify(`⚠️ ${friendlyError(error)}`);
-      return;
-    }
     notify(`Order ${orderId} permanently deleted.`);
   };
 
@@ -769,11 +682,9 @@ export default function App() {
           <Route path="/admin" element={
             !isAdminAuthenticated ? (
               <AdminLoginScreen
-                onLoginSuccess={async () => {
-                  const { data: { user } } = await supabase.auth.getUser();
-                  const { data: profile } = user ? await supabase.from('admin_users').select('role').eq('user_id', user.id).maybeSingle() : { data: null };
-                  setAdminRole(profile?.role === 'owner' ? 'owner' : 'staff');
-                  setIsAdminAuthenticated(Boolean(profile));
+                onLoginSuccess={(role) => {
+                  setAdminRole(role);
+                  setIsAdminAuthenticated(true);
                 }}
               />
             ) : (

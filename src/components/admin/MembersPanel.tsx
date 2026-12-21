@@ -2,15 +2,15 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { Member, Order } from '../../types';
 import { fetchAllMembers } from '../../lib/members';
 import { friendlyError } from '../../lib/friendlyError';
+import { toCsv } from '../../lib/csv';
+import { logAdminEvent } from '../../lib/supabase';
 
 const isConfirmed = (status: string) => status === 'Paid' || status === 'Shipped';
 
 function downloadCsv(rows: Array<Record<string, string | number>>, filename: string) {
   if (!rows.length) return;
-  const headers = Object.keys(rows[0]);
-  const escape = (value: string | number) => `"${String(value ?? '').replace(/"/g, '""')}"`;
-  const csv = [headers.map(escape).join(','), ...rows.map((row) => headers.map((h) => escape(row[h])).join(','))].join('\n');
-  const url = URL.createObjectURL(new Blob([`\uFEFF${csv}`], { type: 'text/csv;charset=utf-8;' }));
+  void logAdminEvent('export_csv', 'export', filename, { rows: rows.length });
+  const url = URL.createObjectURL(new Blob([`\uFEFF${toCsv(rows)}`], { type: 'text/csv;charset=utf-8;' }));
   const link = document.createElement('a');
   link.href = url;
   link.download = filename;

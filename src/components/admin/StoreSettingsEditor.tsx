@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { PaymentMethodSetting, StoreSettings } from '../../types';
 import { useStoreSettings } from '../../lib/storeSettings';
 import { friendlyError } from '../../lib/friendlyError';
+import { useReauth } from './MfaComponents';
 
 const inputClass = 'w-full bg-surface-container-low border border-outline-variant rounded-lg p-2.5 text-sm text-on-surface focus:outline-none focus:ring-2 focus:ring-primary';
 const labelClass = 'block text-xs font-bold text-on-surface mb-1';
@@ -31,16 +32,24 @@ export const StoreSettingsEditor: React.FC<{ onNotify?: (message: string) => voi
 
   const missingPayment = draft.paymentMethods.some((method) => method.enabled && (!method.accountNumber?.trim() || !method.accountName?.trim()));
 
+  const { run: withReauth, dialog: reauthDialog } = useReauth();
+
   const handleSave = async (event: React.FormEvent) => {
     event.preventDefault();
+    const mapsUrl = (draft.mapsUrl || '').trim();
+    if (mapsUrl && !/^https:\/\//i.test(mapsUrl)) {
+      onNotify?.('⚠️ The map link must start with https://');
+      return;
+    }
     setSaving(true);
     try {
-      await saveSettings({
+      // Changing payment accounts needs a fresh authenticator code.
+      await withReauth(() => saveSettings({
         ...draft,
         addressLines: linesToList(addressText),
         deliveryZones: linesToList(zonesText),
         whatsapp: draft.whatsapp.replace(/\D/g, ''),
-      });
+      }));
       onNotify?.('✅ Store settings saved.');
     } catch (error) {
       onNotify?.(`⚠️ ${friendlyError(error)}`);
@@ -57,6 +66,8 @@ export const StoreSettingsEditor: React.FC<{ onNotify?: (message: string) => voi
   );
 
   return (
+    <>
+    {reauthDialog}
     <form onSubmit={handleSave} className="bg-surface-container-lowest rounded-2xl border border-outline-variant/30 p-margin-desktop shadow-sm space-y-6">
       <div>
         <h3 className="text-headline-sm font-bold text-on-surface mb-1">Business details</h3>
@@ -146,5 +157,6 @@ export const StoreSettingsEditor: React.FC<{ onNotify?: (message: string) => voi
         {saving ? 'Saving…' : 'Save settings'}
       </button>
     </form>
+    </>
   );
 };
